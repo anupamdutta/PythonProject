@@ -1,5 +1,6 @@
 """
 Market Data Feed Provider: High-speed Zerodha WebSocket + Local Instrument Mapping
+Includes expiry & underlying MCX futures metadata for devolvement margin tracking.
 """
 import os
 import csv
@@ -14,7 +15,7 @@ import requests
 from typing import Dict, List, Optional
 import websocket
 from PyQt6.QtCore import QObject, pyqtSignal
-from .models import Quote, get_default_lot_size
+from .models import Quote, get_default_lot_size, resolve_lot_size
 
 
 INSTRUMENTS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instruments.csv")
@@ -24,6 +25,7 @@ CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.j
 class DataFeedManager(QObject):
     quote_received = pyqtSignal(object)        # Emits Quote
     connection_status = pyqtSignal(str, bool)  # (status_message, is_connected)
+    instruments_loaded = pyqtSignal()          # Emits whenever instruments.csv finishes loading
 
     def __init__(self, user_id: str = ""):
         super().__init__()
@@ -32,7 +34,7 @@ class DataFeedManager(QObject):
         self.user_id: str = user_id or self._load_user_id_from_config()
         self.subscribed_symbols: Dict[str, Quote] = {}          # symbol -> Quote
         self.token_to_symbol: Dict[int, str] = {}               # token -> symbol
-        self.instrument_lookup: Dict[str, dict] = {}            # symbol / exchange:symbol -> {token, lot, exchange}
+        self.instrument_lookup: Dict[str, dict] = {}            # symbol / exchange:symbol -> metadata dict
         self.all_symbols_list: List[str] = []                   # for autocomplete
         self._running: bool = False
         self._sim_thread: Optional[threading.Thread] = None
@@ -53,37 +55,102 @@ class DataFeedManager(QObject):
         return ""
 
     def _load_local_instruments(self):
-        """Loads instruments from local disk cache and checks if daily refresh is needed."""
+        """Loads instruments from local disk cache (including expiry & MCX underlying futures links)."""
         if os.path.exists(INSTRUMENTS_FILE):
             try:
-                # If file is older than 24 hours, update in background
                 age_seconds = time.time() - os.path.getmtime(INSTRUMENTS_FILE)
                 if age_seconds > 86400:
                     threading.Thread(target=self._download_and_cache_instruments, daemon=True).start()
 
                 with open(INSTRUMENTS_FILE, mode="r", encoding="utf-8", errors="ignore") as f:
                     reader = csv.DictReader(f)
-                    lookup = {}
-                    sym_list = []
+                    lookup: Dict[str, dict] = {}
+                    sym_list: List[str] = []
+                    mcx_futures_by_name: Dict[str, List[dict]] = {}
+                    mcx_options: List[dict] = []
+
                     for row in reader:
                         sym = row.get("tradingsymbol", "").strip().upper()
                         exch = row.get("exchange", "").strip().upper()
                         tok_str = row.get("instrument_token", "")
                         lot_str = row.get("lot_size", "1")
-                        if sym and tok_str.isdigit() and (exch in ("NFO", "BFO", "MCX") or sym in ("NIFTY 50", "SENSEX") or row.get("segment") == "INDICES"):
+                        if sym and tok_str.isdigit() and (
+                            exch in ("NFO", "BFO", "MCX")
+                            or sym in ("NIFTY 50", "SENSEX")
+                            or row.get("segment") == "INDICES"
+                        ):
                             tok = int(tok_str)
                             lot = int(lot_str) if lot_str.isdigit() else 1
-                            item = {"token": tok, "lot": lot, "exchange": exch, "symbol": sym}
+                            expiry = row.get("expiry", "").strip()
+                            name = row.get("name", "").strip().upper()
+                            inst_type = row.get("instrument_type", "").strip().upper()
+                            try:
+                                last_px = float(row.get("last_price") or 0.0)
+                            except ValueError:
+                                last_px = 0.0
+                            try:
+                                strike_val = float(row.get("strike") or 0.0)
+                            except ValueError:
+                                strike_val = 0.0
+
+                            item = {
+                                "token": tok,
+                                "lot": lot,
+                                "exchange": exch,
+                                "symbol": sym,
+                                "name": name,
+                                "expiry": expiry,
+                                "instrument_type": inst_type,
+                                "strike": strike_val,
+                                "last_price": last_px,
+                                "underlying_fut": "",
+                            }
                             lookup[f"{exch}:{sym}"] = item
                             lookup[sym] = item
                             if exch in ("NFO", "BFO", "MCX"):
                                 sym_list.append(sym)
+
+                            if exch == "MCX":
+                                if inst_type == "FUT" and name and expiry:
+                                    mcx_futures_by_name.setdefault(name, []).append(item)
+                                elif inst_type in ("CE", "PE") and name:
+                                    mcx_options.append(item)
+
+                    # Link each MCX option to the current/next available underlying futures contract
+                    # (handles bi-monthly metals like Gold/Silver where Oct & Nov options devolve into Dec FUT)
+                    for name, futs in mcx_futures_by_name.items():
+                        futs.sort(key=lambda x: x["expiry"])
+
+                    for opt in mcx_options:
+                        futs = mcx_futures_by_name.get(opt["name"], [])
+                        opt_exp = opt["expiry"]
+                        matched_fut = ""
+                        if futs:
+                            if opt_exp:
+                                for fut in futs:
+                                    if fut["expiry"] >= opt_exp:
+                                        matched_fut = fut["symbol"]
+                                        break
+                            if not matched_fut:
+                                matched_fut = futs[0]["symbol"]
+                        opt["underlying_fut"] = matched_fut
+
                     self.instrument_lookup = lookup
                     self.all_symbols_list = sorted(list(set(sym_list)))
+                    self.instruments_loaded.emit()
             except Exception as e:
                 print("Error loading local instruments:", e)
         else:
             threading.Thread(target=self._download_and_cache_instruments, daemon=True).start()
+
+    def get_underlying_futures_symbol(self, symbol: str, exchange: str = "MCX") -> Optional[str]:
+        """Returns the underlying MCX futures symbol for a given option contract, if available."""
+        sym = (symbol or "").strip().upper()
+        exch = (exchange or "").strip().upper()
+        info = self.instrument_lookup.get(f"{exch}:{sym}") or self.instrument_lookup.get(sym)
+        if info and info.get("underlying_fut"):
+            return info["underlying_fut"]
+        return None
 
     def _download_and_cache_instruments(self):
         try:
@@ -230,7 +297,6 @@ class DataFeedManager(QObject):
                     q.ltp = ltp
 
                     if pkt_len in (28, 32):
-                        # Index quote packet (28 or 32 bytes)
                         hi, lo, op, cl = struct.unpack(">IIII", pkt[8:24])
                         q.high = hi / 100.0
                         q.low = lo / 100.0
@@ -250,12 +316,9 @@ class DataFeedManager(QObject):
                             q.change = round(q.ltp - q.close, 2)
                             q.change_pct = round((q.change / q.close) * 100, 2)
 
-                    # Extract Level 2 Depth: Best Bid & Best Ask (184 bytes)
                     if pkt_len == 184:
-                        # Best Bid: quantity (4), price (4), orders (2) starting at offset 64
                         b_qty = struct.unpack(">I", pkt[64:68])[0]
                         b_price = struct.unpack(">I", pkt[68:72])[0] / 100.0
-                        # Best Ask: starting at offset 64 + 5*12 = 124
                         s_qty = struct.unpack(">I", pkt[124:128])[0]
                         s_price = struct.unpack(">I", pkt[128:132])[0] / 100.0
 
@@ -285,18 +348,9 @@ class DataFeedManager(QObject):
 
         if token and (f"{exchange}:{symbol}" in self.instrument_lookup or symbol in self.instrument_lookup):
             lookup_lot = self.instrument_lookup.get(f"{exchange}:{symbol}", {}).get("lot") or self.instrument_lookup.get(symbol, {}).get("lot")
-            if lookup_lot and (lot_size is None or lot_size <= 1):
-                if "CRUDEOIL" in symbol and not "CRUDEOILM" in symbol:
-                    lot_size = 100
-                elif "CRUDEOILM" in symbol:
-                    lot_size = 10
-                elif "NATURALGAS" in symbol and not "NATGASMINI" in symbol:
-                    lot_size = 1250
-                else:
-                    lot_size = lookup_lot
-
-        if lot_size is None or lot_size <= 0:
-            lot_size = get_default_lot_size(symbol)
+            lot_size = resolve_lot_size(symbol, exchange, lookup_lot if (lot_size is None or lot_size <= 1) else lot_size)
+        else:
+            lot_size = resolve_lot_size(symbol, exchange, lot_size)
 
         quote = Quote(
             symbol=symbol,
@@ -361,8 +415,10 @@ class DataFeedManager(QObject):
                         continue
 
                     if q.ltp <= 0:
-                        q.ltp = 100.0
-                    tick_step = 0.05 if q.ltp < 200 else 0.15
+                        meta = self.instrument_lookup.get(f"{q.exchange}:{symbol}") or self.instrument_lookup.get(symbol)
+                        seed_px = float(meta.get("last_price", 0.0)) if meta else 0.0
+                        q.ltp = seed_px if seed_px > 0 else 100.0
+                    tick_step = 0.05 if q.ltp < 200 else (1.0 if q.ltp >= 1000 else 0.15)
                     delta = random.choice([-2, -1, -1, 0, 1, 1, 2]) * tick_step
                     new_ltp = max(0.50, round(q.ltp + delta, 2))
                     q.ltp = new_ltp

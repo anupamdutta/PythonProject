@@ -7,8 +7,9 @@ import uuid
 from datetime import datetime
 from typing import Dict, List, Optional, Callable
 from .models import (
-    Order, Position, Quote, OrderAction, OrderType, OrderStatus, ProductType
+    Order, Position, Quote, OrderAction, OrderType, OrderStatus, ProductType, resolve_lot_size
 )
+from .margin import calculate_portfolio_margin, simulate_order_margin_delta
 
 
 POSITIONS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "positions.json")
@@ -18,17 +19,16 @@ class PaperTradingEngine:
     def __init__(self, initial_capital: float = 500000.0):
         self.initial_capital: float = initial_capital
         self.cash_balance: float = initial_capital
-        self.positions: Dict[str, Position] = {}  # key: f"{symbol}_{product}"
+        self.positions: Dict[str, Position] = {}
         self.orders: List[Order] = []
         self.quotes: Dict[str, Quote] = {}
+        self.instrument_meta: Dict[str, dict] = {}
         self.on_portfolio_update: Optional[Callable[[], None]] = None
         self.on_order_update: Optional[Callable[[Order], None]] = None
 
-        # Load persisted positions from file
         self.load_state_from_file()
 
     def reset_account(self, initial_capital: Optional[float] = None):
-        """Resets the account to fresh state and clears positions file."""
         if initial_capital is not None:
             self.initial_capital = initial_capital
         self.cash_balance = self.initial_capital
@@ -39,10 +39,8 @@ class PaperTradingEngine:
             self.on_portfolio_update()
 
     def update_quote(self, quote: Quote):
-        """Receives a new quote tick, updates MTM using Bid/Ask, and checks pending limit orders."""
         self.quotes[quote.symbol] = quote
 
-        # Update MTM for open positions matching this symbol using Best Bid (for Long) and Best Ask (for Short)
         for pos_key, pos in self.positions.items():
             if pos.symbol == quote.symbol:
                 if pos.net_qty != 0:
@@ -50,36 +48,68 @@ class PaperTradingEngine:
                 elif quote.ltp > 0:
                     pos.current_ltp = quote.ltp
 
-        # Check pending limit orders
         self._check_pending_orders(quote)
 
         if self.on_portfolio_update:
             self.on_portfolio_update()
 
     def _check_pending_orders(self, quote: Quote):
-        """Matches pending limit orders against latest tick price."""
-        for order in self.orders:
+        for order in list(self.orders):
             if order.status != OrderStatus.PENDING:
                 continue
             if order.symbol != quote.symbol:
                 continue
 
-            fill = False
-            fill_price = order.price
+            ltp = quote.ltp
+            if ltp <= 0 and quote.bid <= 0 and quote.ask <= 0:
+                continue
 
-            if order.action == OrderAction.BUY:
-                check_price = quote.ask if quote.ask > 0 else quote.ltp
-                if check_price > 0 and check_price <= order.price:
-                    fill = True
-                    fill_price = min(order.price, check_price)
-            elif order.action == OrderAction.SELL:
-                check_price = quote.bid if quote.bid > 0 else quote.ltp
-                if check_price > 0 and check_price >= order.price:
-                    fill = True
-                    fill_price = max(order.price, check_price)
+            if order.order_type == OrderType.LIMIT:
+                fill = False
+                fill_price = order.price
+                if order.action == OrderAction.BUY:
+                    check_price = quote.ask if quote.ask > 0 else ltp
+                    if check_price > 0 and check_price <= order.price:
+                        fill = True
+                        fill_price = min(order.price, check_price)
+                elif order.action == OrderAction.SELL:
+                    check_price = quote.bid if quote.bid > 0 else ltp
+                    if check_price > 0 and check_price >= order.price:
+                        fill = True
+                        fill_price = max(order.price, check_price)
+                if fill:
+                    self._execute_fill(order, fill_price)
 
-            if fill:
-                self._execute_fill(order, fill_price)
+            elif order.order_type in (OrderType.SL_M, OrderType.SL):
+                trig = order.trigger_price
+                if trig <= 0:
+                    continue
+                if not order.triggered:
+                    if order.action == OrderAction.SELL:
+                        trig_ref = quote.bid if quote.bid > 0 else ltp
+                        if (ltp > 0 and ltp <= trig) or (trig_ref > 0 and trig_ref <= trig):
+                            order.triggered = True
+                    else:
+                        trig_ref = quote.ask if quote.ask > 0 else ltp
+                        if (ltp > 0 and ltp >= trig) or (trig_ref > 0 and trig_ref >= trig):
+                            order.triggered = True
+
+                if order.triggered:
+                    if order.order_type == OrderType.SL_M:
+                        if order.action == OrderAction.SELL:
+                            fill_price = quote.bid if quote.bid > 0 else (ltp if ltp > 0 else trig)
+                        else:
+                            fill_price = quote.ask if quote.ask > 0 else (ltp if ltp > 0 else trig)
+                        self._execute_fill(order, fill_price)
+                    else:
+                        if order.action == OrderAction.SELL:
+                            check_price = quote.bid if quote.bid > 0 else ltp
+                            if check_price > 0 and check_price >= order.price:
+                                self._execute_fill(order, max(order.price, check_price))
+                        else:
+                            check_price = quote.ask if quote.ask > 0 else ltp
+                            if check_price > 0 and check_price <= order.price:
+                                self._execute_fill(order, min(order.price, check_price))
 
     def place_order(
         self,
@@ -91,9 +121,14 @@ class PaperTradingEngine:
         lot_size: int,
         price: float = 0.0,
         product: ProductType = ProductType.MIS,
+        trigger_price: float = 0.0,
+        is_protective_sl: bool = False,
+        quantity_override: Optional[int] = None,
+        attach_sl_trigger: float = 0.0,
     ) -> Order:
-        """Creates and executes paper order. Market BUY executes at Best Ask, Market SELL at Best Bid."""
-        quantity = lots * lot_size
+        resolved_lot = resolve_lot_size(symbol, exchange, lot_size)
+        lots = max(1, int(lots or 1))
+        quantity = int(quantity_override) if (quantity_override is not None and quantity_override > 0) else (lots * resolved_lot)
         order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
 
         order = Order(
@@ -103,15 +138,45 @@ class PaperTradingEngine:
             action=action,
             order_type=order_type,
             lots=lots,
-            lot_size=lot_size,
+            lot_size=resolved_lot,
             quantity=quantity,
             price=price,
+            trigger_price=trigger_price,
             product=product,
             status=OrderStatus.PENDING,
+            is_protective_sl=is_protective_sl,
+            attach_sl_trigger=attach_sl_trigger if order_type in (OrderType.MARKET, OrderType.LIMIT) else 0.0,
         )
         self.orders.insert(0, order)
 
         quote = self.quotes.get(symbol)
+        est_px = price if price > 0 else (
+            (quote.ask if (action == OrderAction.BUY and quote and quote.ask > 0) else
+             (quote.bid if (action == OrderAction.SELL and quote and quote.bid > 0) else
+              (quote.ltp if quote and quote.ltp > 0 else 0.0)))
+        )
+
+        # Pre-trade portfolio margin check (skip only for protective SL; also catches unhedging a short leg)
+        if not is_protective_sl and est_px > 0:
+            add_margin, _ = simulate_order_margin_delta(
+                self.positions,
+                symbol,
+                exchange,
+                action,
+                quantity,
+                est_px,
+                product,
+                instrument_meta=self.instrument_meta,
+                quotes=self.quotes,
+            )
+            avail = self.available_margin
+            if add_margin > avail + 1e-6:
+                order.status = OrderStatus.REJECTED
+                order.rejection_reason = (
+                    f"Insufficient margin: Need ₹{add_margin:,.0f}, Avail ₹{avail:,.0f}"
+                )
+                self.save_state_to_file()
+                return order
 
         if order_type == OrderType.MARKET:
             if quote and (quote.ltp > 0 or quote.ask > 0 or quote.bid > 0):
@@ -127,7 +192,10 @@ class PaperTradingEngine:
                 order.status = OrderStatus.REJECTED
                 order.rejection_reason = "No market price / bid-ask available"
         elif order_type == OrderType.LIMIT:
-            if quote and quote.ltp > 0:
+            if price <= 0:
+                order.status = OrderStatus.REJECTED
+                order.rejection_reason = "Limit price must be > 0"
+            elif quote and quote.ltp > 0:
                 if action == OrderAction.BUY:
                     check_p = quote.ask if quote.ask > 0 else quote.ltp
                     if check_p <= price:
@@ -136,6 +204,15 @@ class PaperTradingEngine:
                     check_p = quote.bid if quote.bid > 0 else quote.ltp
                     if check_p >= price:
                         self._execute_fill(order, check_p)
+        elif order_type in (OrderType.SL_M, OrderType.SL):
+            if trigger_price <= 0:
+                order.status = OrderStatus.REJECTED
+                order.rejection_reason = "SL trigger price must be > 0"
+            elif order_type == OrderType.SL and price <= 0:
+                order.status = OrderStatus.REJECTED
+                order.rejection_reason = "SL limit price must be > 0"
+            elif quote and (quote.ltp > 0 or quote.bid > 0 or quote.ask > 0):
+                self._check_pending_orders(quote)
 
         self.save_state_to_file()
 
@@ -146,8 +223,60 @@ class PaperTradingEngine:
 
         return order
 
+    def set_position_sl(self, pos_key: str, trigger_price: float, limit_price: float = 0.0) -> Optional[Order]:
+        pos = self.positions.get(pos_key)
+        if not pos or pos.net_qty == 0:
+            return None
+        self._cancel_protective_sls(pos.symbol, pos.product)
+        if trigger_price <= 0:
+            self.save_state_to_file()
+            if self.on_portfolio_update:
+                self.on_portfolio_update()
+            return None
+
+        sl_action = OrderAction.SELL if pos.net_qty > 0 else OrderAction.BUY
+        otype = OrderType.SL if limit_price > 0 else OrderType.SL_M
+        qty = abs(pos.net_qty)
+        resolved_lot = resolve_lot_size(pos.symbol, pos.exchange, pos.lot_size)
+        lots = max(1, qty // resolved_lot) if resolved_lot > 0 else 1
+
+        return self.place_order(
+            symbol=pos.symbol,
+            exchange=pos.exchange,
+            action=sl_action,
+            order_type=otype,
+            lots=lots,
+            lot_size=resolved_lot,
+            price=limit_price,
+            trigger_price=trigger_price,
+            product=pos.product,
+            is_protective_sl=True,
+            quantity_override=qty,
+        )
+
+    def get_active_sl_order(self, symbol: str, product: ProductType) -> Optional[Order]:
+        for o in self.orders:
+            if (
+                o.status == OrderStatus.PENDING
+                and o.symbol == symbol
+                and o.product == product
+                and o.order_type in (OrderType.SL, OrderType.SL_M)
+            ):
+                return o
+        return None
+
+    def _cancel_protective_sls(self, symbol: str, product: ProductType):
+        for o in self.orders:
+            if (
+                o.status == OrderStatus.PENDING
+                and o.symbol == symbol
+                and o.product == product
+                and o.order_type in (OrderType.SL, OrderType.SL_M)
+                and o.is_protective_sl
+            ):
+                o.status = OrderStatus.CANCELLED
+
     def cancel_order(self, order_id: str) -> bool:
-        """Cancels a pending order."""
         for order in self.orders:
             if order.order_id == order_id and order.status == OrderStatus.PENDING:
                 order.status = OrderStatus.CANCELLED
@@ -158,7 +287,6 @@ class PaperTradingEngine:
         return False
 
     def _execute_fill(self, order: Order, fill_price: float):
-        """Fills order, updates position and cash balance."""
         order.filled_price = fill_price
         order.filled_at = datetime.now()
         order.status = OrderStatus.COMPLETE
@@ -227,21 +355,40 @@ class PaperTradingEngine:
         quote = self.quotes.get(order.symbol)
         pos.update_mtm(fill_price, quote.bid if quote else 0.0, quote.ask if quote else 0.0)
 
-        # Save to file on fill
+        if pos.net_qty == 0:
+            self._cancel_protective_sls(pos.symbol, pos.product)
+        elif order.attach_sl_trigger > 0 and not order.is_protective_sl:
+            sl_trig = order.attach_sl_trigger
+            order.attach_sl_trigger = 0.0
+            sl_action = OrderAction.SELL if pos.net_qty > 0 else OrderAction.BUY
+            self.place_order(
+                symbol=order.symbol,
+                exchange=order.exchange,
+                action=sl_action,
+                order_type=OrderType.SL_M,
+                lots=order.lots,
+                lot_size=order.lot_size,
+                price=0.0,
+                trigger_price=sl_trig,
+                product=order.product,
+                is_protective_sl=True,
+                quantity_override=order.quantity,
+            )
+
         self.save_state_to_file()
 
         if self.on_order_update:
             self.on_order_update(order)
 
     def close_position(self, pos_key: str):
-        """Market exits an open position at realistic Bid/Ask."""
         pos = self.positions.get(pos_key)
         if not pos or pos.net_qty == 0:
             return
 
         action = OrderAction.SELL if pos.net_qty > 0 else OrderAction.BUY
         qty = abs(pos.net_qty)
-        lots = max(1, qty // pos.lot_size)
+        resolved_lot = resolve_lot_size(pos.symbol, pos.exchange, pos.lot_size)
+        lots = max(1, qty // resolved_lot) if resolved_lot > 0 else 1
 
         quote = self.quotes.get(pos.symbol)
         if action == OrderAction.SELL:
@@ -255,21 +402,20 @@ class PaperTradingEngine:
             action=action,
             order_type=OrderType.MARKET,
             lots=lots,
-            lot_size=pos.lot_size,
-            price=exit_price or 100.0,
-            product=pos.product
+            lot_size=resolved_lot,
+            price=exit_price or 0.0,
+            product=pos.product,
+            quantity_override=qty,
         )
 
     def close_all_positions(self):
-        """Closes all open positions immediately."""
-        active_keys = [k for k, p in self.positions.items() if p.net_qty != 0]
-        for key in active_keys:
+        # Close SHORT legs first so long hedge legs are never exited before the short legs they cover
+        active_items = [(k, p) for k, p in self.positions.items() if p.net_qty != 0]
+        active_items.sort(key=lambda kv: 0 if kv[1].net_qty < 0 else 1)
+        for key, _ in active_items:
             self.close_position(key)
 
-    # ---------------- File Persistence ----------------
-
     def save_state_to_file(self):
-        """Saves open positions, cash balance, and order history to positions.json."""
         try:
             positions_data = {}
             for k, p in self.positions.items():
@@ -294,7 +440,7 @@ class PaperTradingEngine:
                     }
 
             orders_data = []
-            for o in self.orders[:50]:  # Save recent 50 orders
+            for o in self.orders[:500]:
                 orders_data.append({
                     "order_id": o.order_id,
                     "symbol": o.symbol,
@@ -305,9 +451,14 @@ class PaperTradingEngine:
                     "lot_size": o.lot_size,
                     "quantity": o.quantity,
                     "price": o.price,
+                    "trigger_price": o.trigger_price,
+                    "triggered": o.triggered,
+                    "is_protective_sl": o.is_protective_sl,
+                    "attach_sl_trigger": o.attach_sl_trigger,
                     "filled_price": o.filled_price,
                     "status": o.status.value,
                     "product": o.product.value,
+                    "rejection_reason": o.rejection_reason,
                     "created_at": o.created_at.isoformat(),
                     "filled_at": o.filled_at.isoformat() if o.filled_at else None
                 })
@@ -326,7 +477,6 @@ class PaperTradingEngine:
             print("Failed to save positions file:", e)
 
     def load_state_from_file(self):
-        """Loads persisted positions from positions.json on startup."""
         if not os.path.exists(POSITIONS_FILE):
             return
 
@@ -359,7 +509,6 @@ class PaperTradingEngine:
                 )
                 self.positions[k] = pos
 
-            # Load orders
             loaded_orders = []
             for od in data.get("orders", []):
                 o = Order(
@@ -372,9 +521,14 @@ class PaperTradingEngine:
                     lot_size=od.get("lot_size", 1),
                     quantity=od["quantity"],
                     price=od["price"],
+                    trigger_price=od.get("trigger_price", 0.0),
+                    triggered=od.get("triggered", False),
+                    is_protective_sl=od.get("is_protective_sl", False),
+                    attach_sl_trigger=od.get("attach_sl_trigger", 0.0),
                     filled_price=od.get("filled_price", 0.0),
                     status=OrderStatus(od["status"]),
                     product=ProductType(od.get("product", "NRML")),
+                    rejection_reason=od.get("rejection_reason", ""),
                     created_at=datetime.fromisoformat(od["created_at"]) if od.get("created_at") else datetime.now(),
                     filled_at=datetime.fromisoformat(od["filled_at"]) if od.get("filled_at") else None
                 )
@@ -382,8 +536,6 @@ class PaperTradingEngine:
             self.orders = loaded_orders
         except Exception as e:
             print("Failed to load positions file:", e)
-
-    # ---------------- Metrics ----------------
 
     @property
     def total_realized_pnl(self) -> float:
@@ -402,14 +554,20 @@ class PaperTradingEngine:
         return self.initial_capital + self.total_mtm
 
     @property
+    def margin_breakdown(self) -> dict[str, float]:
+        return calculate_portfolio_margin(
+            self.positions,
+            instrument_meta=self.instrument_meta,
+            quotes=self.quotes,
+        )
+
+    @property
+    def devolvement_margin(self) -> float:
+        return self.margin_breakdown.get("devolvement_margin", 0.0)
+
+    @property
     def margin_used(self) -> float:
-        used = 0.0
-        for pos in self.positions.values():
-            if pos.net_qty > 0:
-                used += pos.avg_buy_price * pos.net_qty
-            elif pos.net_qty < 0:
-                used += (pos.current_ltp * abs(pos.net_qty)) * 1.5
-        return used
+        return self.margin_breakdown["total"]
 
     @property
     def available_margin(self) -> float:

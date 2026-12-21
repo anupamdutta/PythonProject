@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QFont
-from engine.models import get_default_lot_size
+from engine.models import get_default_lot_size, resolve_lot_size
 
 
 class EditWatchlistDialog(QDialog):
@@ -24,10 +24,11 @@ class EditWatchlistDialog(QDialog):
         self.setFixedSize(580, 520)
         self.current_symbols = []
         for sym, d in current_symbols_data.items():
+            exch = d.get("exchange", "MCX")
             self.current_symbols.append({
                 "symbol": sym,
-                "exchange": d.get("exchange", "MCX"),
-                "lot_size": d.get("lot_size", 1)
+                "exchange": exch,
+                "lot_size": resolve_lot_size(sym, exch, d.get("lot_size", 1))
             })
         self.completer = completer
         self.config = config or {}
@@ -197,7 +198,7 @@ class EditWatchlistDialog(QDialog):
                 return
 
         exch = self.exch_combo.currentText()
-        lot = get_default_lot_size(sym)
+        lot = resolve_lot_size(sym, exch)
         self.current_symbols.append({"symbol": sym, "exchange": exch, "lot_size": lot})
         self.input_sym.clear()
         self._refresh_list_widget()
@@ -253,7 +254,14 @@ class EditWatchlistDialog(QDialog):
                 {"symbol": "BANKEX26NOV58000PE", "exchange": "BFO", "lot_size": 30},
             ]
         elif text in self.config.get("saved_profiles", {}):
-            self.current_symbols = list(self.config["saved_profiles"][text])
+            self.current_symbols = [
+                {
+                    "symbol": item["symbol"],
+                    "exchange": item.get("exchange", "MCX"),
+                    "lot_size": resolve_lot_size(item["symbol"], item.get("exchange", "MCX"), item.get("lot_size", 1)),
+                }
+                for item in self.config["saved_profiles"][text]
+            ]
         self._refresh_list_widget()
 
     def _save_as_new_profile(self):

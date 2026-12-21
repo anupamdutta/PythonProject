@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QKeyEvent
-from engine.models import Quote, get_default_lot_size
+from engine.models import Quote, get_default_lot_size, resolve_lot_size
 
 
 INSTRUMENTS_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "instruments.csv")
@@ -212,7 +212,8 @@ class WatchlistWidget(QWidget):
                     sym = row.get("tradingsymbol", "").strip().upper()
                     lot_str = row.get("lot_size", "1")
                     if sym and exch in ("NFO", "BFO", "MCX"):
-                        lot = int(lot_str) if lot_str.isdigit() else 1
+                        raw_lot = int(lot_str) if lot_str.isdigit() else 1
+                        lot = resolve_lot_size(sym, exch, raw_lot)
                         self.instruments_cache[sym] = {"exchange": exch, "lot": lot}
                         symbols_list.append(sym)
 
@@ -292,12 +293,12 @@ class WatchlistWidget(QWidget):
             )
             return False
 
-        if lot_size is None or lot_size <= 0:
-            if symbol in self.instruments_cache:
-                lot_size = self.instruments_cache[symbol]["lot"]
-                exchange = self.instruments_cache[symbol]["exchange"]
-            else:
-                lot_size = get_default_lot_size(symbol)
+        cached = self.instruments_cache.get(symbol)
+        if cached and (lot_size is None or lot_size <= 0):
+            exchange = cached["exchange"]
+        csv_lot = cached["lot"] if cached else lot_size
+        raw_lot = lot_size if (lot_size is not None and lot_size > 1) else csv_lot
+        lot_size = resolve_lot_size(symbol, exchange, raw_lot)
 
         quote = Quote(symbol=symbol, exchange=exchange, lot_size=lot_size)
         self.symbols_data[symbol] = {
