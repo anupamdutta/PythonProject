@@ -31,6 +31,9 @@ class PositionsWidget(QWidget):
         title = QLabel("OPEN POSITIONS BOOK")
         title.setStyleSheet("font-weight: 800; color: #8b96ad; font-size: 11px; letter-spacing: 0.8px;")
 
+        self.live_pnl_lbl = QLabel("Live P&L (Open): ₹0.00")
+        self.live_pnl_lbl.setStyleSheet("font-weight: 700; color: #8b96ad; font-size: 11px; font-family: 'JetBrains Mono', monospace;")
+
         self.exit_all_btn = QPushButton("EXIT ALL")
         self.exit_all_btn.setObjectName("ExitAllBtn")
         self.exit_all_btn.setFixedHeight(26)
@@ -38,6 +41,8 @@ class PositionsWidget(QWidget):
 
         top_bar.addWidget(title)
         top_bar.addStretch()
+        top_bar.addWidget(self.live_pnl_lbl)
+        top_bar.addSpacing(12)
         top_bar.addWidget(self.exit_all_btn)
         layout.addLayout(top_bar)
 
@@ -104,9 +109,19 @@ class PositionsWidget(QWidget):
         tip = f"SL-Market: Trigger ₹{sl_order.trigger_price:.2f} (Qty {sl_order.quantity})"
         return txt, QColor("#ffb74d"), tip
 
+    def _update_live_pnl_label(self, open_positions: dict):
+        total_unrealized = sum(p.unrealized_pnl for p in open_positions.values())
+        sign = "+" if total_unrealized >= 0 else ""
+        color = "#00e676" if total_unrealized > 0 else ("#ff5252" if total_unrealized < 0 else "#8b96ad")
+        self.live_pnl_lbl.setText(f"Live P&L (Open): ₹{sign}{total_unrealized:,.2f}")
+        self.live_pnl_lbl.setStyleSheet(
+            f"font-weight: 700; color: {color}; font-size: 11px; font-family: 'JetBrains Mono', monospace;"
+        )
+
     def update_positions(self, positions: dict, orders: list = None):
         """Refreshes open positions list, live MTM, and SL badges without flickering action buttons."""
         open_positions = {k: p for k, p in positions.items() if p.net_qty != 0}
+        self._update_live_pnl_label(open_positions)
         new_keys = list(open_positions.keys())
         sl_map = self._build_sl_lookup(orders)
 

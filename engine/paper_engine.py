@@ -61,22 +61,21 @@ class PaperTradingEngine:
                 continue
 
             ltp = quote.ltp
-            if ltp <= 0 and quote.bid <= 0 and quote.ask <= 0:
+            if ltp <= 0:
+                # Only trigger/execute when an actual market trade (LTP) is printed
                 continue
 
             if order.order_type == OrderType.LIMIT:
                 fill = False
                 fill_price = order.price
                 if order.action == OrderAction.BUY:
-                    check_price = quote.ask if quote.ask > 0 else ltp
-                    if check_price > 0 and check_price <= order.price:
+                    if ltp <= order.price:
                         fill = True
-                        fill_price = min(order.price, check_price)
+                        fill_price = quote.ask if quote.ask > 0 else ltp
                 elif order.action == OrderAction.SELL:
-                    check_price = quote.bid if quote.bid > 0 else ltp
-                    if check_price > 0 and check_price >= order.price:
+                    if ltp >= order.price:
                         fill = True
-                        fill_price = max(order.price, check_price)
+                        fill_price = quote.bid if quote.bid > 0 else ltp
                 if fill:
                     self._execute_fill(order, fill_price)
 
@@ -86,30 +85,28 @@ class PaperTradingEngine:
                     continue
                 if not order.triggered:
                     if order.action == OrderAction.SELL:
-                        trig_ref = quote.bid if quote.bid > 0 else ltp
-                        if (ltp > 0 and ltp <= trig) or (trig_ref > 0 and trig_ref <= trig):
+                        if ltp <= trig:
                             order.triggered = True
                     else:
-                        trig_ref = quote.ask if quote.ask > 0 else ltp
-                        if (ltp > 0 and ltp >= trig) or (trig_ref > 0 and trig_ref >= trig):
+                        if ltp >= trig:
                             order.triggered = True
 
                 if order.triggered:
                     if order.order_type == OrderType.SL_M:
                         if order.action == OrderAction.SELL:
-                            fill_price = quote.bid if quote.bid > 0 else (ltp if ltp > 0 else trig)
+                            fill_price = quote.bid if quote.bid > 0 else ltp
                         else:
-                            fill_price = quote.ask if quote.ask > 0 else (ltp if ltp > 0 else trig)
+                            fill_price = quote.ask if quote.ask > 0 else ltp
                         self._execute_fill(order, fill_price)
                     else:
                         if order.action == OrderAction.SELL:
-                            check_price = quote.bid if quote.bid > 0 else ltp
-                            if check_price > 0 and check_price >= order.price:
-                                self._execute_fill(order, max(order.price, check_price))
+                            if ltp >= order.price:
+                                fill_price = quote.bid if quote.bid > 0 else ltp
+                                self._execute_fill(order, fill_price)
                         else:
-                            check_price = quote.ask if quote.ask > 0 else ltp
-                            if check_price > 0 and check_price <= order.price:
-                                self._execute_fill(order, min(order.price, check_price))
+                            if ltp <= order.price:
+                                fill_price = quote.ask if quote.ask > 0 else ltp
+                                self._execute_fill(order, fill_price)
 
     def place_order(
         self,
@@ -286,6 +283,35 @@ class PaperTradingEngine:
                 return True
         return False
 
+    def cancel_all_pending_orders(self, reason: str = "") -> int:
+        cancelled_orders = []
+        for order in self.orders:
+            if order.status == OrderStatus.PENDING:
+                order.status = OrderStatus.CANCELLED
+                if reason and not order.rejection_reason:
+                    order.rejection_reason = reason
+                cancelled_orders.append(order)
+        if cancelled_orders:
+            self.save_state_to_file()
+            if self.on_order_update:
+                self.on_order_update(cancelled_orders[0])
+        return len(cancelled_orders)
+
+    def cancel_stale_pending_orders(self, today=None) -> int:
+        current_date = today or datetime.now().date()
+        cancelled_orders = []
+        for order in self.orders:
+            if order.status == OrderStatus.PENDING and order.created_at.date() < current_date:
+                order.status = OrderStatus.CANCELLED
+                if not order.rejection_reason:
+                    order.rejection_reason = "Auto-cancelled: Day end"
+                cancelled_orders.append(order)
+        if cancelled_orders:
+            self.save_state_to_file()
+            if self.on_order_update:
+                self.on_order_update(cancelled_orders[0])
+        return len(cancelled_orders)
+
     def _execute_fill(self, order: Order, fill_price: float):
         order.filled_price = fill_price
         order.filled_at = datetime.now()
@@ -415,6 +441,30 @@ class PaperTradingEngine:
         for key, _ in active_items:
             self.close_position(key)
 
+    def place_basket_order(self, legs: list) -> list:
+        """Places a multi-leg basket order, executing BUY legs before SELL legs for hedge margin benefit."""
+        if not legs:
+            return []
+        ordered_legs = sorted(
+            legs,
+            key=lambda l: 0 if l.get("action") == OrderAction.BUY else 1
+        )
+        placed = []
+        for leg in ordered_legs:
+            order = self.place_order(
+                symbol=leg["symbol"],
+                exchange=leg["exchange"],
+                action=leg["action"],
+                order_type=leg["order_type"],
+                lots=leg["lots"],
+                lot_size=leg["lot_size"],
+                price=leg.get("price", 0.0),
+                product=leg.get("product", ProductType.NRML),
+                trigger_price=leg.get("trigger_price", 0.0),
+            )
+            placed.append(order)
+        return placed
+
     def save_state_to_file(self):
         try:
             positions_data = {}
@@ -534,6 +584,7 @@ class PaperTradingEngine:
                 )
                 loaded_orders.append(o)
             self.orders = loaded_orders
+            self.cancel_stale_pending_orders()
         except Exception as e:
             print("Failed to load positions file:", e)
 

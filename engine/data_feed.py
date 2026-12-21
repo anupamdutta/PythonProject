@@ -171,7 +171,7 @@ class DataFeedManager(QObject):
         self._sim_thread = threading.Thread(target=self._run_sim_loop, daemon=True)
         self._sim_thread.start()
 
-        if self.mode == "LIVE" and self.enctoken:
+        if self.mode == "LIVE" and self.enctoken and self._ws is None:
             self._start_websocket()
 
     def stop(self):
@@ -209,29 +209,36 @@ class DataFeedManager(QObject):
     def _start_websocket(self):
         if not self.enctoken:
             return
-        if self._ws:
-            try:
-                self._ws.close()
-            except Exception:
-                pass
+        old_ws = self._ws
 
         enc_encoded = urllib.parse.quote(self.enctoken)
-        ws_url = f"wss://ws.zerodha.com/?api_key=kitefront&user_id={self.user_id}&enctoken={enc_encoded}&uid=12345&user-agent=kite3-web&version=3.0.0"
+        uid = int(time.time() * 1000)
+        ws_url = f"wss://ws.zerodha.com/?api_key=kitefront&user_id={self.user_id}&enctoken={enc_encoded}&uid={uid}&user-agent=kite3-web&version=3.0.0"
 
-        self._ws = websocket.WebSocketApp(
+        new_ws = websocket.WebSocketApp(
             ws_url,
             on_open=self._on_ws_open,
             on_message=self._on_ws_message,
             on_error=self._on_ws_error,
             on_close=self._on_ws_close
         )
+        self._ws = new_ws
+
+        if old_ws is not None:
+            try:
+                old_ws.close()
+            except Exception:
+                pass
+
         self._ws_thread = threading.Thread(
-            target=lambda: self._ws.run_forever(sslopt={"cert_reqs": ssl.CERT_NONE}, ping_interval=15, ping_timeout=10),
+            target=lambda: new_ws.run_forever(sslopt={"cert_reqs": ssl.CERT_NONE}, ping_interval=15, ping_timeout=10),
             daemon=True
         )
         self._ws_thread.start()
 
     def _on_ws_open(self, ws):
+        if ws is not self._ws:
+            return
         self.connection_status.emit("🟢 ZERODHA LIVE (WS Connected)", True)
         self._resubscribe_all_ws()
 
@@ -330,14 +337,19 @@ class DataFeedManager(QObject):
                     self.quote_received.emit(q)
 
     def _on_ws_error(self, ws, err):
+        if ws is not self._ws:
+            return
         if self.mode == "LIVE":
             self.connection_status.emit(f"WS Warning: {str(err)[:25]}", False)
 
     def _on_ws_close(self, ws, close_status_code, close_msg):
+        if ws is not self._ws:
+            return
         if self.mode == "LIVE" and self._running:
             self.connection_status.emit("Zerodha WS Reconnecting...", False)
             time.sleep(3)
-            self._start_websocket()
+            if ws is self._ws and self.mode == "LIVE" and self._running:
+                self._start_websocket()
 
     def subscribe(self, symbol: str, exchange: str = "MCX", lot_size: Optional[int] = None) -> Quote:
         symbol = symbol.strip().upper()

@@ -23,6 +23,7 @@ from .order_panel import OrderPanel
 from .positions_table import PositionsWidget, ClosedPositionsWidget
 from .orders_table import OrdersWidget
 from .login_dialog import SettingsLoginDialog
+from .basket_order_dialog import BasketOrderDialog
 from .styles import DARK_THEME_QSS, SLATE_LIGHT_THEME_QSS, FONT_STACK
 
 
@@ -221,6 +222,12 @@ class MainWindow(QMainWindow):
         self.mode_toggle_btn.setToolTip("Quick toggle between Live Feed and Offline Simulation Feed")
         self.mode_toggle_btn.clicked.connect(self._toggle_feed_mode)
         h_layout.addWidget(self.mode_toggle_btn)
+
+        self.basket_btn = QPushButton("📦 Basket")
+        self.basket_btn.setObjectName("SecondaryBtn")
+        self.basket_btn.setToolTip("Place a multi-leg basket order (BUY/SELL options with LIMIT or MARKET orders)")
+        self.basket_btn.clicked.connect(self._open_basket_order_dialog)
+        h_layout.addWidget(self.basket_btn)
 
         self.settings_btn = QPushButton("⚙ Settings")
         self.settings_btn.setObjectName("SecondaryBtn")
@@ -695,6 +702,26 @@ class MainWindow(QMainWindow):
             self.config["feed_mode"] = "LIVE"
         self._save_config()
 
+    def _open_basket_order_dialog(self):
+        dlg = BasketOrderDialog(
+            all_symbols=self.feed.all_symbols_list,
+            instrument_lookup=self.feed.instrument_lookup,
+            quotes=self.feed.subscribed_symbols,
+            parent=self,
+        )
+        dlg.basket_submitted.connect(self._handle_basket_order)
+        dlg.exec()
+
+    def _handle_basket_order(self, legs: list):
+        for leg in legs:
+            self.feed.subscribe(leg["symbol"], leg["exchange"], leg["lot_size"])
+        placed = self.engine.place_basket_order(legs)
+        self._refresh_portfolio_views()
+        rejected = [o for o in placed if o.status == OrderStatus.REJECTED]
+        if rejected:
+            msg = "\n".join(f"{o.symbol}: {o.rejection_reason}" for o in rejected)
+            QMessageBox.warning(self, "Basket Partially Rejected", f"{len(rejected)} leg(s) rejected:\n{msg}")
+
     def _open_settings(self):
         dlg = SettingsLoginDialog(
             current_mode=self.feed.mode,
@@ -754,6 +781,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_watchlist_to_config()
+        self.engine.cancel_all_pending_orders(reason="Auto-cancelled on app exit")
         self.engine.save_state_to_file()
         self.feed.stop()
         event.accept()
